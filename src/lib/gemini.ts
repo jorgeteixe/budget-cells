@@ -233,6 +233,85 @@ export function stripMeasurementDetails(description: string): string {
 	return cleaned || description.trim();
 }
 
+const UNIT_TOKEN =
+	/^(?:pa|p\.a\.|ud|uds|u|un|m|ml|m2|m²|m3|m³|kg|t|h|l|pp|p\.p\.|mes|d[ií]a)\.?(?=\s)/i;
+
+function normalizeForCompare(text: string): string {
+	return text
+		.toLowerCase()
+		.normalize('NFD')
+		.replace(/[\u0300-\u036f]/g, '')
+		.replace(/[^\p{L}\p{N}]+/gu, ' ')
+		.trim();
+}
+
+/**
+ * Remove the bold header line ("CA1.01 Pa Retirada de mobiliario existente")
+ * from the start of a description: code, unit and short title are never wanted
+ * in the copy-paste text.
+ */
+export function stripLeadingTitle(
+	description: string,
+	title?: string | null,
+	unit?: string | null,
+	lineId?: string | null
+): string {
+	let text = description.trim();
+	const original = text;
+
+	if (lineId && text.startsWith(lineId)) {
+		text = text.slice(lineId.length).trimStart();
+	}
+
+	if (unit && text.toLowerCase().startsWith(unit.toLowerCase() + ' ')) {
+		text = text.slice(unit.length).trimStart();
+	} else {
+		const unitMatch = UNIT_TOKEN.exec(text);
+		// Only drop a bare unit when it's clearly a prefix before a capitalised title
+		if (unitMatch && /^\s+\p{Lu}/u.test(text.slice(unitMatch[0].length))) {
+			text = text.slice(unitMatch[0].length).trimStart();
+		}
+	}
+
+	const removePrefix = (prefix: string): boolean => {
+		const target = normalizeForCompare(prefix);
+		if (!target) return false;
+		const words = text.split(/\s+/);
+		for (let n = 1; n <= words.length; n++) {
+			const candidate = normalizeForCompare(words.slice(0, n).join(' '));
+			if (candidate === target) {
+				const rest = words.slice(n).join(' ').trim();
+				// Only a standalone header is followed by a new capitalised paragraph.
+				// "Title, para su..." or "Title y retirada..." means the paragraph itself
+				// starts with those words, so keep them.
+				if (!/^\p{Lu}/u.test(rest)) return false;
+				text = rest;
+				return true;
+			}
+			if (candidate.length > target.length) break;
+		}
+		return false;
+	};
+
+	if (title) {
+		removePrefix(title);
+	}
+
+	// Heuristic safety net: "Title Title, long paragraph..." — the paragraph
+	// usually starts by repeating the title, so drop the first copy.
+	const words = text.split(/\s+/);
+	for (let n = Math.min(15, Math.floor(words.length / 2)); n >= 2; n--) {
+		const first = normalizeForCompare(words.slice(0, n).join(' '));
+		const second = normalizeForCompare(words.slice(n, 2 * n).join(' '));
+		if (first && first === second) {
+			text = words.slice(n).join(' ');
+			break;
+		}
+	}
+
+	return text.trim() || original;
+}
+
 async function processChunkWithGemini(
 	text: string,
 	apiKey: string,
@@ -260,8 +339,12 @@ CRITICAL — Spanish MEDICIONES layout for each partida is usually:
 
 For LINE ITEMS:
 - lineId: Item code from PDF (like "CA1.03", "1.1", "A.01") or null if none
+- title: The short bold resumen title that follows the code and unit on the first line
+  (e.g. for "CA1.01 Pa Retirada de mobiliario existente" the title is "Retirada de mobiliario existente").
+  Use null if there is none.
 - description: ONLY the work description text (the paragraph that explains the work).
-  Optionally include the short resumen title if it adds meaning.
+  NEVER include the code, the unit (Pa, ud, m, m², m³, kg, h...) or the short bold title in the description,
+  even if the paragraph repeats the same words. The description starts where the long paragraph starts.
   DO NOT include measurement breakdown content. Never put any of this in description:
   - Subtitles like "Zapatas aisladas", "Viga de atado", "Planta vivienda", "Pozos cimentac..."
   - Location/element labels like "P1, P2, P3...", "C.1.1", "C.F.1", "VC.T-1"
@@ -290,10 +373,11 @@ Return JSON in this exact format:
     },
     {
       "type": "line",
-      "lineId": "CA1.03",
-      "description": "Only the work description paragraph, without measurement tables",
-      "quantity": 53.49,
-      "unit": "m³",
+      "lineId": "CA1.01",
+      "title": "Retirada de mobiliario existente",
+      "description": "Retirada de mobiliario existente, para su posterior transporte y vertido a vertedero autorizado.",
+      "quantity": 1,
+      "unit": "Pa",
       "unitPrice": 0,
       "total": 0
     }
@@ -384,7 +468,9 @@ export async function processWithGemini(
 		const items: BudgetItem[] = allItems.map((item: any) => {
 			const rawDescription = item.description || 'No description';
 			const description =
-				item.type === 'separator' ? rawDescription : stripMeasurementDetails(rawDescription);
+				item.type === 'separator'
+					? rawDescription
+					: stripLeadingTitle(stripMeasurementDetails(rawDescription), item.title, item.unit, item.lineId);
 			const chunks = chunkDescription(description, maxChunkLength);
 			return {
 				id: crypto.randomUUID(),
